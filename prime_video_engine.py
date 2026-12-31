@@ -1,11 +1,7 @@
 """PRIME GHOST video engine: exact trim + intro + moving text watermark + outro.
 
 Everything happens in ONE FFmpeg pass, so the video is encoded at most once.
-When only trimming is active (no watermark / intro / outro) a lossless stream-copy
-fast path is attempted first (seconds instead of tens of minutes).
-Includes real-time `-progress pipe:1` parsing, stall/total timeout protection,
-pause/resume (SIGSTOP/SIGCONT), GPU (NVENC) auto-detection, and CPU/RAM-aware
-preset/thread scaling.
+When only trimming / watermarking is active the original audio is stream-copied.
 No Telegram imports here; used through prime_media_ui.MediaService.
 """
 
@@ -13,11 +9,12 @@ import asyncio
 import json
 import logging
 import os
-import re
 import shutil
 import signal
 import time
 import uuid
+
+import prime_job_control as jobs
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +23,150 @@ LOOP_EXTS = (".mp4", ".gif")
 _COPY_AUDIO = {"aac", "mp3", "ac3", "eac3", "opus"}
 _SPEED = {"slow": (0.06, 12), "medium": (0.12, 8), "fast": (0.22, 4)}  # width/s, corner seconds
 _SEMAPHORE = None
-_SEMAPHORE_LIMIT = None
-_NVENC_CACHE = None
+_NVENC = None
+
+
+def _env_int(name, default):
+    try:
+        return max(1, int(os.environ.get(name, "")))
+    except ValueError:
+        return default
+
+
+def max_encode_secs():
+    return _env_int("PG_VIDEO_TIMEOUT_SECS", 6 * 3600)     # safety net only; slow jobs are not killed
+
+
+def stall_secs():
+    return _env_int("PG_VIDEO_STALL_SECS", 300)            # no progress at all for this long
+
+
+def _ffmpeg_threads():
+    # use every core; `nice` still lets downloads / uploads take the CPU first
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cores = os.cpu_count() or 2
+    return _env_int("PG_FFMPEG_THREADS", cores)
+
+
+class ProcessingSkipped(Exception):
+    """The user asked to send the file without processing."""
+
+
+async def nvenc_available():
+    """True when an NVIDIA GPU encoder really works here (e.g. a Colab GPU runtime)."""
+    global _NVENC
+    if _NVENC is None:
+        try:
+            rc, _, _ = await _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi",
+                                   "-i", "color=s=256x256:d=0.2", "-c:v", "h264_nvenc", "-f", "null", "-"])
+        except OSError:
+            rc = 1
+        _NVENC = rc == 0
+        logger.info("Video encoder: %s", "NVIDIA GPU (h264_nvenc)" if _NVENC else "CPU (libx264)")
+    return _NVENC
+
+
+def codec_args(mode, gpu, kbps):
+    """Encoder settings. The bitrate cap keeps the output close to the source size."""
+    if gpu:
+        args = ["-c:v", "h264_nvenc", "-preset", "fast", "-rc", "vbr", "-cq", "28", "-b:v", f"{kbps}k"]
+    else:
+        args = ["-c:v", "libx264", "-preset", "veryfast" if mode == "quality" else "ultrafast", "-crf", "23"]
+    return args + ["-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k", "-threads", str(_ffmpeg_threads())]
+
+
+async def _notify(on_progress, info):
+    try:
+        await asyncio.wait_for(on_progress(info), timeout=15)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:                                 # a status edit must never break the job
+        logger.debug("progress callback failed: %r", e)
+
+
+async def _encode(cmd, expected, cancel_checker=None, on_progress=None):
+    """Run FFmpeg with real progress, stall and total-time limits. Returns (rc, stderr tail)."""
+    cmd = [cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]]
+    if shutil.which("nice"):
+        cmd = ["nice", "-n", "10", *cmd]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    start = time.monotonic()
+    state = {"done": 0.0, "moved": start}
+    tail = bytearray()
+
+    async def read_progress():
+        async for line in proc.stdout:
+            key, _, value = line.decode("ascii", "ignore").strip().partition("=")
+            if key == "out_time_us" and value.isdigit():
+                secs = int(value) / 1e6
+                if secs > state["done"]:
+                    state["done"], state["moved"] = secs, time.monotonic()
+
+    async def read_errors():
+        while True:
+            chunk = await proc.stderr.read(4096)
+            if not chunk:
+                break
+            tail.extend(chunk)
+            del tail[:-1500]
+
+    readers = [asyncio.ensure_future(read_progress()), asyncio.ensure_future(read_errors())]
+    job, frozen_at = jobs.CURRENT.get(), None
+    waiter = asyncio.ensure_future(proc.wait())
+    report = None
+    try:
+        while True:
+            done, _ = await asyncio.wait({waiter}, timeout=0.5)
+            now = time.monotonic()
+            if job is not None and not done:
+                if job.skip_processing:
+                    raise ProcessingSkipped()
+                if job.paused and frozen_at is None and os.name == "posix":
+                    proc.send_signal(signal.SIGSTOP)
+                    frozen_at = now
+                if frozen_at is not None:
+                    if job.paused:
+                        continue
+                    proc.send_signal(signal.SIGCONT)
+                    start += now - frozen_at                # paused time does not count
+                    state["moved"] += now - frozen_at
+                    frozen_at = None
+            elapsed = now - start
+            if on_progress and (report is None or report.done()):
+                speed = state["done"] / elapsed if elapsed > 0 else 0.0
+                report = asyncio.ensure_future(_notify(on_progress, {
+                    "state": "encoding", "pct": min(99.0, state["done"] * 100 / max(0.1, expected)),
+                    "speed": speed, "elapsed": elapsed, "done": state["done"], "total": expected,
+                    "eta": (expected - state["done"]) / speed if speed > 0 else None}))
+            if done:
+                await asyncio.gather(*readers)
+                return proc.returncode, bytes(tail).decode("utf-8", "ignore")
+            if cancel_checker and cancel_checker():
+                raise asyncio.CancelledError("Video processing cancelled")
+            if elapsed > max_encode_secs():
+                pct = int(state["done"] * 100 / max(0.1, expected))
+                raise VideoProcessingError(
+                    f"timed out after {max_encode_secs() // 60} min at {pct}% - video too long for this server")
+            if now - state["moved"] > stall_secs():
+                raise VideoProcessingError(f"FFmpeg made no progress for {stall_secs()}s - stopped")
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        for task in (waiter, *readers):
+            if proc.returncode is None or not task.done():
+                try:
+                    await asyncio.wait_for(task, timeout=10)
+                except BaseException:
+                    pass
+        if report is not None and not report.done():
+            report.cancel()
 
 
 class VideoProcessingError(Exception):
@@ -39,122 +178,12 @@ def _even(n):
     return max(2, n - (n % 2))
 
 
-def detect_system_resources(work_path=None):
-    """Inspect CPU cores, RAM, disk space, and optional NVENC GPU support."""
-    cpu_count = max(1, os.cpu_count() or 1)
-    ram_total_mb = 0
-    ram_avail_mb = 0
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
-            info = {}
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 2:
-                    info[parts[0].rstrip(":")] = int(parts[1])
-            ram_total_mb = info.get("MemTotal", 0) // 1024
-            ram_avail_mb = (info.get("MemAvailable") or info.get("MemFree", 0)) // 1024
-    except Exception:
-        pass
-
-    disk_free_mb = 0
-    try:
-        target = work_path if (work_path and os.path.exists(work_path)) else os.getcwd()
-        disk_free_mb = shutil.disk_usage(target).free // (1024 * 1024)
-    except Exception:
-        pass
-
-    has_nvenc = _detect_nvenc_sync()
-    low_cpu = cpu_count <= 2 and not has_nvenc
-    low_ram = 0 < ram_avail_mb < 1536
-    low_disk = 0 < disk_free_mb < 2048
-    low_resource = low_cpu or low_ram
-
-    warnings = []
-    if low_cpu:
-        warnings.append(f"Low CPU ({cpu_count} vCPU, no GPU)")
-    if low_ram:
-        warnings.append(f"Low RAM ({ram_avail_mb} MB free)")
-    if low_disk:
-        warnings.append(f"Low Disk ({disk_free_mb} MB free)")
-
-    env_preset = (os.getenv("PG_VIDEO_PRESET") or "").strip().lower()
-    if env_preset in ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium"):
-        preset = env_preset
-    elif has_nvenc:
-        preset = "p4"
-    elif cpu_count <= 2 or (0 < ram_avail_mb < 2560):
-        preset = "ultrafast"
-    elif cpu_count <= 4:
-        preset = "superfast"
-    else:
-        preset = "veryfast"
-
-    # Protect tiny VMs, but allow parallel encodes when plenty of RAM/CPU exist.
-    env_conc = os.getenv("PG_VIDEO_MAX_CONCURRENT")
-    if env_conc and env_conc.isdigit():
-        max_concurrent = max(1, min(4, int(env_conc)))
-    elif has_nvenc or (cpu_count >= 8 and ram_avail_mb >= 8192):
-        max_concurrent = 2
-    else:
-        max_concurrent = 1
-
-    return {
-        "cpu_count": cpu_count,
-        "ram_total_mb": ram_total_mb,
-        "ram_avail_mb": ram_avail_mb,
-        "disk_free_mb": disk_free_mb,
-        "has_nvenc": has_nvenc,
-        "preset": preset,
-        "max_concurrent": max_concurrent,
-        "low_resource": low_resource,
-        "low_disk": low_disk,
-        "warning": " • ".join(warnings),
-    }
-
-
-def _detect_nvenc_sync():
-    """Return True only if ffmpeg exposes h264_nvenc AND an NVIDIA device appears present."""
-    global _NVENC_CACHE
-    if _NVENC_CACHE is not None:
-        return _NVENC_CACHE
-    _NVENC_CACHE = False
-    if os.getenv("PG_VIDEO_DISABLE_GPU", "0") == "1":
-        return False
-    if not (os.path.exists("/dev/nvidia0") or os.getenv("COLAB_GPU") or shutil.which("nvidia-smi")):
-        return False
-    if not shutil.which("ffmpeg"):
-        return False
-    try:
-        import subprocess
-        out = subprocess.check_output(
-            ["ffmpeg", "-hide_banner", "-encoders"],
-            stderr=subprocess.DEVNULL, timeout=5,
-        ).decode("utf-8", "ignore")
-        _NVENC_CACHE = "h264_nvenc" in out
-    except Exception:
-        _NVENC_CACHE = False
-    return _NVENC_CACHE
-
-
-def _get_semaphore(max_concurrent=1):
-    global _SEMAPHORE, _SEMAPHORE_LIMIT
-    limit = max(1, int(max_concurrent or 1))
-    if _SEMAPHORE is None or _SEMAPHORE_LIMIT != limit:
-        _SEMAPHORE = asyncio.Semaphore(limit)
-        _SEMAPHORE_LIMIT = limit
-    return _SEMAPHORE
-
-
-async def _run(cmd, cancel_checker=None, pause_checker=None, timeout_s=None):
-    """Run a subprocess; kill on cancel or timeout; support pause/resume via SIGSTOP/SIGCONT."""
+async def _run(cmd, cancel_checker=None):
+    """Run a subprocess; kill it on cancel. Returns (returncode, stdout, stderr tail)."""
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     task = asyncio.ensure_future(proc.communicate())
-    started = time.monotonic()
-    paused = False
-    paused_total = 0.0
-    pause_started = 0.0
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=0.5)
@@ -163,27 +192,7 @@ async def _run(cmd, cancel_checker=None, pause_checker=None, timeout_s=None):
                 return proc.returncode, out, err[-1500:].decode("utf-8", "ignore")
             if cancel_checker and cancel_checker():
                 raise asyncio.CancelledError("Video processing cancelled")
-            want_pause = bool(pause_checker and pause_checker())
-            if want_pause != paused and hasattr(signal, "SIGSTOP"):
-                try:
-                    os.kill(proc.pid, signal.SIGSTOP if want_pause else signal.SIGCONT)
-                    paused = want_pause
-                    if paused:
-                        pause_started = time.monotonic()
-                    else:
-                        paused_total += max(0.0, time.monotonic() - pause_started)
-                except ProcessLookupError:
-                    pass
-            if timeout_s and not paused:
-                active = (time.monotonic() - started) - paused_total
-                if active > timeout_s:
-                    raise VideoProcessingError(f"FFmpeg timed out after {int(timeout_s)}s")
     finally:
-        if paused and proc.returncode is None and hasattr(signal, "SIGCONT"):
-            try:
-                os.kill(proc.pid, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
         if proc.returncode is None:
             try:
                 proc.kill()
@@ -195,174 +204,9 @@ async def _run(cmd, cancel_checker=None, pause_checker=None, timeout_s=None):
                 pass
 
 
-async def _run_with_progress(
-    cmd,
-    expected_duration,
-    cancel_checker=None,
-    pause_checker=None,
-    progress_callback=None,
-    timeout_s=None,
-    stall_timeout_s=180.0,
-):
-    """Run FFmpeg with `-progress pipe:1 -nostats` and stream real-time progress metrics."""
-    prog_cmd = list(cmd)
-    # Inject -progress pipe:1 -nostats right after ffmpeg binary
-    if prog_cmd and os.path.basename(prog_cmd[0]).startswith("ffmpeg"):
-        prog_cmd[1:1] = ["-progress", "pipe:1", "-nostats"]
-
-    proc = await asyncio.create_subprocess_exec(
-        *prog_cmd,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    err_chunks = []
-
-    async def _drain_stderr():
-        total = 0
-        while True:
-            chunk = await proc.stderr.read(4096)
-            if not chunk:
-                break
-            err_chunks.append(chunk)
-            total += len(chunk)
-            while total > 8192 and err_chunks:
-                dropped = err_chunks.pop(0)
-                total -= len(dropped)
-
-    stderr_task = asyncio.create_task(_drain_stderr())
-    started = time.monotonic()
-    last_progress_at = started
-    last_emit_at = 0.0
-    last_out_time = 0.0
-    paused = False
-    paused_total = 0.0
-    pause_started = 0.0
-    speed_x = 0.0
-    expected = max(0.0, float(expected_duration or 0.0))
-
-    async def _emit(pct, out_s, spd, eta_s, force=False):
-        nonlocal last_emit_at
-        if not progress_callback:
-            return
-        now = time.monotonic()
-        if not force and (now - last_emit_at) < 1.5:
-            return
-        last_emit_at = now
-        try:
-            res = progress_callback(pct, out_s, expected, spd, eta_s)
-            if asyncio.iscoroutine(res):
-                await res
-        except Exception:
-            pass
-
-    await _emit(0.0, 0.0, 0.0, None, force=True)
-
-    try:
-        while True:
-            if cancel_checker and cancel_checker():
-                raise asyncio.CancelledError("Video processing cancelled")
-
-            want_pause = bool(pause_checker and pause_checker())
-            if want_pause != paused and hasattr(signal, "SIGSTOP"):
-                try:
-                    os.kill(proc.pid, signal.SIGSTOP if want_pause else signal.SIGCONT)
-                    paused = want_pause
-                    if paused:
-                        pause_started = time.monotonic()
-                    else:
-                        paused_total += max(0.0, time.monotonic() - pause_started)
-                        last_progress_at = time.monotonic()
-                except ProcessLookupError:
-                    pass
-
-            if paused:
-                await asyncio.sleep(0.4)
-                continue
-
-            now = time.monotonic()
-            active_elapsed = (now - started) - paused_total
-            if timeout_s and active_elapsed > timeout_s:
-                raise VideoProcessingError(f"FFmpeg timed out after {int(timeout_s)}s")
-            if stall_timeout_s and (now - last_progress_at) > stall_timeout_s:
-                raise VideoProcessingError(f"FFmpeg stalled (no progress for {int(stall_timeout_s)}s)")
-
-            try:
-                raw = await asyncio.wait_for(proc.stdout.readline(), timeout=0.6)
-            except asyncio.TimeoutError:
-                continue
-
-            if not raw:
-                break
-
-            line = raw.decode("utf-8", "ignore").strip()
-            if not line or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-
-            if k in ("out_time_us", "out_time_ms"):
-                try:
-                    val = float(v)
-                    if val >= 0:
-                        out_s = val / 1_000_000.0
-                        if out_s > last_out_time:
-                            last_out_time = out_s
-                            last_progress_at = time.monotonic()
-                except ValueError:
-                    pass
-            elif k == "speed":
-                m = re.match(r"([0-9]+(?:\.[0-9]+)?)x", v)
-                if m:
-                    try:
-                        speed_x = float(m.group(1))
-                    except ValueError:
-                        pass
-            elif k == "progress":
-                if expected > 0:
-                    pct = min(99.9 if v != "end" else 100.0, (last_out_time * 100.0) / expected)
-                    eff_speed = speed_x if speed_x > 0.01 else (
-                        last_out_time / max(0.001, (time.monotonic() - started) - paused_total)
-                        if last_out_time > 0 else 0.0
-                    )
-                    eta_s = max(0.0, (expected - last_out_time) / eff_speed) if eff_speed > 0.01 else None
-                else:
-                    pct, eff_speed, eta_s = (100.0 if v == "end" else 0.0), speed_x, None
-                await _emit(pct, last_out_time, eff_speed, eta_s, force=(v == "end"))
-                if v == "end":
-                    last_progress_at = time.monotonic()
-
-        rc = await proc.wait()
-        await stderr_task
-        err_text = b"".join(err_chunks)[-1500:].decode("utf-8", "ignore")
-        return rc, err_text
-    finally:
-        if paused and proc.returncode is None and hasattr(signal, "SIGCONT"):
-            try:
-                os.kill(proc.pid, signal.SIGCONT)
-            except ProcessLookupError:
-                pass
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
-            try:
-                await proc.wait()
-            except BaseException:
-                pass
-        if not stderr_task.done():
-            stderr_task.cancel()
-            try:
-                await stderr_task
-            except BaseException:
-                pass
-
-
 async def probe(path):
     """-> {duration, width, height, fps, audio: [codec, ...]} (width/height as displayed)."""
-    rc, out, err = await _run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path], timeout_s=30)
+    rc, out, err = await _run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path])
     if rc != 0:
         raise VideoProcessingError("unreadable media file")
     data = json.loads(out.decode("utf-8", "ignore") or "{}")
@@ -448,8 +292,8 @@ def overlay_position(motion, position, speed, video_w):
     return x, y
 
 
-async def build_command(src, out, cfg, workdir, font_path=None, resources=None, use_gpu=None):
-    """-> (ffmpeg argv, expected_duration, is_trim_only_copy) or (None, None, False)."""
+async def build_command(src, out, cfg, workdir, font_path=None, gpu=False):
+    """-> (ffmpeg argv, expected_duration) or (None, None) when nothing is enabled."""
     info = await probe(src)
     if not info["width"] or info["duration"] <= 0:
         raise VideoProcessingError("no video stream / unknown duration")
@@ -463,26 +307,15 @@ async def build_command(src, out, cfg, workdir, font_path=None, resources=None, 
                 raise VideoProcessingError(f"{key} media file is missing - upload it again or turn {key} OFF")
             extras[key] = (path, max(0.5, float(cfg.get(key + "_secs") or 3)))
     if not (head or tail or wm_text or extras):
-        return None, None, False
+        return None, None
 
     keep = info["duration"] - head - tail
     if keep < 0.5:
         raise VideoProcessingError(
             f"trim ({head:g}s + {tail:g}s) leaves nothing of a {info['duration']:.1f}s video")
 
-    res = resources or detect_system_resources(workdir)
-    # Fast lossless copy path for trim-only jobs (no watermark, no intro/outro)
-    if not wm_text and not extras:
-        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
-        if head:
-            cmd += ["-ss", f"{head:.3f}"]
-        cmd += ["-t", f"{keep:.3f}", "-i", src, "-map", "0:v:0", "-map", "0:a?",
-                "-c", "copy", "-map_metadata", "0", "-sn", "-movflags", "+faststart", out]
-        return cmd, keep, True
-
     w, h, fps = _even(info["width"]), _even(info["height"]), info["fps"]
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-           "-threads", "0", "-filter_complex_threads", "0"]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     if head:
         cmd += ["-ss", f"{head:.3f}"]                      # input seek + re-encode = frame accurate
     cmd += ["-t", f"{keep:.3f}", "-i", src]
@@ -497,11 +330,10 @@ async def build_command(src, out, cfg, workdir, font_path=None, resources=None, 
         render_text_png(wm_text, png, w, h, cfg.get("wm_opacity", 70), cfg.get("wm_rotate", 0),
                         cfg.get("wm_size", 25), font_path)
         cmd += ["-i", png]
-        motion = cfg.get("wm_motion", "bounce")
-        x, y = overlay_position(motion, cfg.get("wm_pos", "BR"), cfg.get("wm_speed", "medium"), w)
-        eval_mode = "init" if motion == "static" else "frame"
+        x, y = overlay_position(cfg.get("wm_motion", "bounce"), cfg.get("wm_pos", "BR"),
+                                cfg.get("wm_speed", "medium"), w)
         graph.append(main + "[base]")
-        graph.append(f"[base][{inputs}:v]overlay=x='{x}':y='{y}':eval={eval_mode},format=yuv420p[vmain]")
+        graph.append(f"[base][{inputs}:v]overlay=x='{x}':y='{y}':eval=frame,format=yuv420p[vmain]")
         inputs += 1
     else:
         graph.append(main + ",format=yuv420p[vmain]")
@@ -561,103 +393,45 @@ async def build_command(src, out, cfg, workdir, font_path=None, resources=None, 
             cmd += ["-map", f"[aout{t}]"]
         audio_args = ["-c:a", "aac", "-b:a", "160k"] if tracks else []
 
-    gpu = bool(res["has_nvenc"]) if use_gpu is None else bool(use_gpu)
-    if gpu:
-        vcodec_args = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "25", "-rc", "vbr"]
-    else:
-        cpu_preset = res["preset"] if res["preset"] in (
-            "ultrafast", "superfast", "veryfast", "faster", "fast", "medium"
-        ) else "ultrafast"
-        vcodec_args = ["-c:v", "libx264", "-preset", cpu_preset, "-crf", "23", "-threads", "0"]
-
-    cmd += [*vcodec_args, *audio_args, "-map_metadata", "0", "-sn", "-movflags", "+faststart", out]
-    return cmd, expected, False
+    kbps = max(600, int(os.path.getsize(src) * 8 / info["duration"] / 1000 * 1.1))
+    cmd += [*codec_args(cfg.get("enc_mode", "fast"), gpu, kbps), *audio_args,
+            "-map_metadata", "0", "-sn", "-movflags", "+faststart", out]
+    return cmd, expected
 
 
-async def process_video(
-    src,
-    cfg,
-    font_path=None,
-    cancel_checker=None,
-    progress_callback=None,
-    pause_checker=None,
-    timeout_s=None,
-    stall_timeout_s=180.0,
-):
+async def process_video(src, cfg, font_path=None, cancel_checker=None, on_progress=None):
     """Return the path of the processed .mp4 (in its own folder next to `src`), or `src`
     itself when nothing is enabled. Never returns a partial file."""
+    global _SEMAPHORE
+    if _SEMAPHORE is None:
+        _SEMAPHORE = asyncio.Semaphore(1)                  # one encode at a time: protects RAM/CPU
     workdir = os.path.join(os.path.dirname(os.path.abspath(src)), "pgv_" + uuid.uuid4().hex[:10])
-    os.makedirs(workdir, exist_ok=True)
+    os.makedirs(workdir)
     out = os.path.join(workdir, os.path.splitext(os.path.basename(src))[0] + ".mp4")
-    res = detect_system_resources(workdir)
-    sem = _get_semaphore(res["max_concurrent"])
     ok = False
     try:
-        async with sem:
+        if on_progress and _SEMAPHORE.locked():
+            await _notify(on_progress, {"state": "queued"})
+        while _SEMAPHORE.locked():                         # waiting must stay cancellable
+            job = jobs.CURRENT.get()
+            if job is not None and job.skip_processing:
+                shutil.rmtree(workdir, ignore_errors=True)
+                return src
             if cancel_checker and cancel_checker():
                 raise asyncio.CancelledError("Video processing cancelled")
-            cmd, expected, is_copy = await build_command(src, out, cfg, workdir, font_path, resources=res)
+            await asyncio.sleep(0.5)
+        async with _SEMAPHORE:
+            if cancel_checker and cancel_checker():
+                raise asyncio.CancelledError("Video processing cancelled")
+            gpu = await nvenc_available()
+            cmd, expected = await build_command(src, out, cfg, workdir, font_path, gpu)
             if cmd is None:
                 return src
-
-            # Adaptive total timeout: minimum 15 min, scales with expected video duration
-            eff_timeout = timeout_s
-            if eff_timeout is None:
-                env_to = os.getenv("PG_VIDEO_TIMEOUT_S")
-                if env_to and env_to.isdigit():
-                    eff_timeout = float(env_to)
-                else:
-                    eff_timeout = max(900.0, min(7200.0, float(expected or 600.0) * 6.0))
-
-            rc, err = await _run_with_progress(
-                cmd, expected,
-                cancel_checker=cancel_checker,
-                pause_checker=pause_checker,
-                progress_callback=progress_callback,
-                timeout_s=eff_timeout,
-                stall_timeout_s=stall_timeout_s,
-            )
-            # If trim-only stream copy failed, fall back to re-encode once
-            if rc != 0 and is_copy:
-                logger.warning("FFmpeg stream-copy trim failed (%s), falling back to re-encode", rc)
-                if os.path.exists(out):
-                    os.remove(out)
-                info_retry = await probe(src)
-                head = max(0.0, float(cfg.get("trim_start") or 0))
-                tail = max(0.0, float(cfg.get("trim_end") or 0))
-                keep = max(0.5, info_retry["duration"] - head - tail)
-                fb_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "0"]
-                if head:
-                    fb_cmd += ["-ss", f"{head:.3f}"]
-                fb_preset = res["preset"] if res["preset"] in ("ultrafast", "superfast", "veryfast") else "ultrafast"
-                fb_cmd += ["-t", f"{keep:.3f}", "-i", src, "-c:v", "libx264", "-preset", fb_preset, "-crf", "23",
-                           "-c:a", "aac", "-b:a", "160k", "-map_metadata", "0", "-sn", "-movflags", "+faststart", out]
-                rc, err = await _run_with_progress(
-                    fb_cmd, keep,
-                    cancel_checker=cancel_checker,
-                    pause_checker=pause_checker,
-                    progress_callback=progress_callback,
-                    timeout_s=eff_timeout,
-                    stall_timeout_s=stall_timeout_s,
-                )
-            # If GPU NVENC failed at runtime (e.g. driver mismatch), fall back to CPU libx264 once
-            elif rc != 0 and res["has_nvenc"] and "h264_nvenc" in cmd:
-                logger.warning("FFmpeg NVENC failed (%s), falling back to CPU libx264: %s", rc, err)
-                if os.path.exists(out):
-                    os.remove(out)
-                cpu_res = dict(res, has_nvenc=False, preset="ultrafast" if res["cpu_count"] <= 2 else "superfast")
-                cpu_cmd, expected, _ = await build_command(
-                    src, out, cfg, workdir, font_path, resources=cpu_res, use_gpu=False
-                )
-                rc, err = await _run_with_progress(
-                    cpu_cmd, expected,
-                    cancel_checker=cancel_checker,
-                    pause_checker=pause_checker,
-                    progress_callback=progress_callback,
-                    timeout_s=eff_timeout,
-                    stall_timeout_s=stall_timeout_s,
-                )
-
+            rc, err = await _encode(cmd, expected, cancel_checker, on_progress)
+            if rc != 0 and gpu:                            # GPU refused this file: CPU fallback
+                logger.warning("GPU encode failed, retrying on CPU: %s", err)
+                cmd, expected = await build_command(src, out, cfg, workdir, font_path, False)
+                rc, err = await _encode(cmd, expected, cancel_checker, on_progress)
         if rc != 0:
             logger.warning("ffmpeg failed (%s): %s", rc, err)
             raise VideoProcessingError("FFmpeg failed: " + (err.strip().splitlines() or ["unknown error"])[-1][:160])
@@ -667,16 +441,15 @@ async def process_video(
                 f"output check failed (expected {expected:.1f}s, got {result['duration']:.1f}s)")
         ok = True
         return out
+    except ProcessingSkipped:
+        return src
     finally:
         if not ok or not os.path.exists(out):
             _remove_dir(workdir)
         else:
             png = os.path.join(workdir, "wm.png")
             if os.path.exists(png):
-                try:
-                    os.remove(png)
-                except OSError:
-                    pass
+                os.remove(png)
 
 
 def _remove_dir(path):

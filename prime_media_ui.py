@@ -23,13 +23,14 @@ DEFAULTS = {
     "outro_on": "0", "outro_path": "", "outro_secs": "3",
     "trim_start": "0", "trim_end": "0",
     "wm_on": "0", "wm_text": "", "wm_motion": "bounce", "wm_pos": "BR", "wm_opacity": "70",
-    "wm_rotate": "0", "wm_speed": "medium", "wm_size": "25",
+    "wm_rotate": "0", "wm_speed": "medium", "wm_size": "25", "enc_mode": "fast",
     "pdf_on": "0", "pdf_text": "", "pdf_url": "", "pdf_color": "#25D366",
 }
 CHOICES = {
     "wm_motion": ("bounce", "corners", "scroll", "static"),
     "wm_pos": ("TL", "TC", "TR", "CC", "BL", "BC", "BR"),
     "wm_speed": ("slow", "medium", "fast"),
+    "enc_mode": ("fast", "quality"),
 }
 NUMBERS = {  # key: (min, max, label)
     "intro_secs": (1, 60, "Intro duration (seconds)"), "outro_secs": (1, 60, "Outro duration (seconds)"),
@@ -49,7 +50,8 @@ HELP = {
               "• Intro / Outro: JPG, PNG, GIF or MP4, max 20 MB.\n"
               "• Trim: exact seconds, e.g. Start 5 removes the first 5 seconds.\n"
               "• Watermark: bounce, corners, scroll or static; tilt and opacity are adjustable.\n"
-              "Processing re-encodes the video, so big files take much longer."),
+              "Processing re-encodes the video, so long videos can take a long time on a small server.\n"
+              "Encoding <b>fast</b> is quicker; <b>quality</b> is slower with a better picture."),
     "pdf": ("📄 PDF Tools",
             "Adds a coloured strip with your text on top of <b>every page</b>; tapping it opens your link.\n"
             "Example: text <code>Join @InfinityPrimeVault</code>, link <code>https://t.me/InfinityPrimeVault</code>, "
@@ -192,7 +194,7 @@ class MediaService:
             return kind
         return None
 
-    async def process(self, path, kind, cancel_checker=None, progress_callback=None, pause_checker=None, timeout_s=None):
+    async def process(self, path, kind, cancel_checker=None, on_progress=None):
         """-> processed file path (own sub-folder, same base name) or `path` when not needed.
         Raises MediaError; the caller must then NOT upload anything."""
         s = dict(self.settings())
@@ -208,12 +210,7 @@ class MediaService:
             if cfg["wm_on"] and self.font_provider:
                 font = await loop.run_in_executor(None, self.font_provider)
             try:
-                return await video.process_video(
-                    path, cfg, font, cancel_checker,
-                    progress_callback=progress_callback,
-                    pause_checker=pause_checker,
-                    timeout_s=timeout_s,
-                )
+                return await video.process_video(path, cfg, font, cancel_checker, on_progress)
             except video.VideoProcessingError as e:
                 raise MediaError(f"video processing: {e}") from e
         if kind == "pdf" and self.pdf_active():
@@ -267,6 +264,7 @@ class MediaService:
             [self._tog("💧 Watermark", "wm_on", "v"), b("✏️ WM text", "pm:in:wm_text", "primary")],
             [b(f"🌀 {s['wm_motion']}", "pm:cyc:wm_motion", "primary"), b(f"📍 {s['wm_pos']}", "pm:cyc:wm_pos", "primary")],
             [b(f"🚀 {s['wm_speed']}", "pm:cyc:wm_speed", "primary"), b("🌫 Opacity", "pm:in:wm_opacity", "primary")],
+            [b(f"⚡ Encoding: {s['enc_mode']}", "pm:cyc:enc_mode", "primary")],
             [b("🔄 Rotation", "pm:in:wm_rotate", "primary"), b("📏 Size", "pm:in:wm_size", "primary")],
             [b("💾 Save", "pm:save:v", "success"), b("♻️ Reset", "pm:rst:v", "danger")],
             [self._help("video", "v", help_open), b("🔙 Settings", "ed:menu", "primary")],
